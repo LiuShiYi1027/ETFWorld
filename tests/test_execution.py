@@ -143,11 +143,43 @@ class TestBreakAction:
         assert r['action'] == 'hold'
         assert grid.get_plan(p['id'])['status'] == 'broken'
 
-    def test_stop_marks_closed(self, services):
+    def test_stop_marks_closed_only_without_position(self, services):
         grid, _ = services
         p = self._plan(grid)
         grid.break_action(p['id'], 'stop')
         assert grid.get_plan(p['id'])['status'] == 'closed'
+        # 空仓归档可重复调用，不应产生任何额外账本记录。
+        assert grid.break_action(p['id'], 'stop') == {'action': 'stop', 'id': p['id']}
+
+    def test_stop_rejects_open_position_without_changing_ledger(self, services):
+        grid, trade = services
+        p = self._plan(grid)
+        trade.add_trade({'plan_id': p['id'], 'symbol': '512880',
+                         'trade_date': '2026-07-01', 'direction': 'buy',
+                         'price': 1.15, 'shares': 100, 'grid_level': 1})
+        grid.break_action(p['id'], 'hold')
+
+        with pytest.raises(ValueError, match='不会自动生成卖出成交'):
+            grid.break_action(p['id'], 'stop')
+
+        assert grid.get_plan(p['id'])['status'] == 'broken'
+        assert len(trade.list_trades(plan_id=p['id'])) == 1
+        assert trade.get_positions()[0]['shares'] == 100
+
+    def test_stop_allows_archive_after_real_sells_are_recorded(self, services):
+        grid, trade = services
+        p = self._plan(grid)
+        trade.add_trade({'plan_id': p['id'], 'symbol': '512880',
+                         'trade_date': '2026-07-01', 'direction': 'buy',
+                         'price': 1.15, 'shares': 100, 'grid_level': 1})
+        trade.add_trade({'plan_id': p['id'], 'symbol': '512880',
+                         'trade_date': '2026-07-02', 'direction': 'sell',
+                         'price': 1.05, 'shares': 100, 'grid_level': 1})
+
+        assert grid.break_action(p['id'], 'stop') == {'action': 'stop', 'id': p['id']}
+        assert grid.get_plan(p['id'])['status'] == 'closed'
+        assert len(trade.list_trades(plan_id=p['id'])) == 2
+        assert trade.get_positions()[0]['shares'] == 0
 
     def test_extend_creates_followup_plan(self, services):
         grid, _ = services
@@ -177,18 +209,24 @@ class TestBreakAction:
 
 
 class TestDeletePlan:
+    def _plan(self, grid, name='测试'):
+        return grid.create_plan({'name': name, 'symbol': '510300', 'base_price': 1.0,
+                                 'grid_step': 5, 'grid_count': 3, 'amount_per_grid': 10000})
+
     def test_delete_unlinks_trades_to_core(self, services):
         """回归：删除计划不连带删除成交——解绑为底仓，账本不随计划蒸发"""
         grid, trade = services
-        plan = grid.create_plan({'name': '测试', 'symbol': '510300', 'base_price': 1.0,
-                                 'grid_step': 5, 'grid_count': 3, 'amount_per_grid': 10000})
+        plan = self._plan(grid)
         t = trade.add_trade({'plan_id': plan['id'], 'symbol': '510300',
                              'trade_date': '2026-07-01', 'direction': 'buy',
                              'price': 1.0, 'shares': 100})
         assert t['grid_level'] == 1
 
         r = grid.delete_plan(plan['id'])
-        assert r == {'ok': True, 'unlinked_trades': 1}
+        assert r['ok'] is True
+        assert r['unlinked_trades'] == 1
+        assert r['undo']['plan']['id'] == plan['id']
+        assert r['undo']['trades'] == [{'id': t['id'], 'grid_level': 1}]
         assert grid.get_plan(plan['id']) is None
         kept = trade.list_trades(symbol='510300')
         assert len(kept) == 1                        # 成交保留
@@ -197,15 +235,82 @@ class TestDeletePlan:
         pos = trade.get_positions()
         assert pos[0]['shares'] == 100               # 持仓账本完好
 
+    def test_restore_api_recovers_original_plan_trades_and_levels(self, services):
+        from fastapi.testclient import TestClient
+        from backend.api.main import app
+
+        grid, trade = services
+        plan = self._plan(grid)
+        trade.add_trade({'plan_id': plan['id'], 'symbol': '510300',
+                         'trade_date': '2026-07-01', 'direction': 'buy',
+                         'price': 1.0, 'shares': 100, 'grid_level': 1})
+        trade.add_trade({'plan_id': plan['id'], 'symbol': '510300',
+                         'trade_date': '2026-07-02', 'direction': 'sell',
+                         'price': 1.0526, 'shares': 100, 'grid_level': 1})
+        trade.add_trade({'plan_id': plan['id'], 'symbol': '510300',
+                         'trade_date': '2026-07-01', 'direction': 'buy',
+                         'price': 0.95, 'shares': 200, 'grid_level': 2})
+        before = grid.get_plan(plan['id'])
+        before_trades = trade.list_trades(plan_id=plan['id'])
+        client = TestClient(app)
+
+        deleted = client.delete(f"/api/grid/plans/{plan['id']}")
+        assert deleted.status_code == 200
+        restored_response = client.post('/api/grid/plans/restore', json=deleted.json()['undo'])
+        assert restored_response.status_code == 200
+        assert restored_response.json() == before
+        assert trade.list_trades(plan_id=plan['id']) == before_trades
+
+        # 同一快照不能重复恢复或重复关联成交。
+        with pytest.raises(ValueError, match='已被占用'):
+            grid.restore_plan(deleted.json()['undo'])
+        assert grid.get_plan(plan['id']) == before
+
+    def test_restore_missing_trade_rolls_back_plan(self, services):
+        grid, trade = services
+        plan = self._plan(grid)
+        t = trade.add_trade({'plan_id': plan['id'], 'symbol': '510300',
+                             'trade_date': '2026-07-01', 'direction': 'buy',
+                             'price': 1.0, 'shares': 100})
+        snapshot = grid.delete_plan(plan['id'])['undo']
+        assert trade.delete_trade(t['id']) is True
+
+        with pytest.raises(ValueError, match='原成交已被删除'):
+            grid.restore_plan(snapshot)
+        assert grid.get_plan(plan['id']) is None
+        assert trade.list_trades(symbol='510300') == []
+
+    def test_restore_rejects_core_position_conflict_atomically(self, services):
+        grid, trade = services
+        plan = self._plan(grid)
+        original = trade.add_trade({'plan_id': plan['id'], 'symbol': '510300',
+                                    'trade_date': '2026-07-01', 'direction': 'buy',
+                                    'price': 1.0, 'shares': 100})
+        snapshot = grid.delete_plan(plan['id'])['undo']
+        # 删除后原成交暂属底仓，用户已用这笔份额完成真实卖出。
+        trade.add_trade({'symbol': '510300', 'trade_date': '2026-07-02',
+                         'direction': 'sell', 'price': 1.1, 'shares': 100})
+
+        with pytest.raises(ValueError, match='底仓历史持仓为负'):
+            grid.restore_plan(snapshot)
+        assert grid.get_plan(plan['id']) is None
+        kept = trade.list_trades(symbol='510300')
+        assert len(kept) == 2
+        assert all(t['plan_id'] is None and t['grid_level'] is None for t in kept)
+        assert next(t for t in kept if t['id'] == original['id'])['direction'] == 'buy'
+
     def test_delete_missing_plan(self, services):
         grid, _ = services
         assert grid.delete_plan(999) is None
 
-    def test_delete_planless_no_unlink_count(self, services):
+    def test_delete_and_restore_plan_without_trades(self, services):
         grid, _ = services
-        plan = grid.create_plan({'name': '空仓', 'symbol': '510300', 'base_price': 1.0,
-                                 'grid_step': 5, 'grid_count': 3, 'amount_per_grid': 10000})
-        assert grid.delete_plan(plan['id']) == {'ok': True, 'unlinked_trades': 0}
+        plan = self._plan(grid, name='空仓')
+        deleted = grid.delete_plan(plan['id'])
+        assert deleted['ok'] is True
+        assert deleted['unlinked_trades'] == 0
+        assert deleted['undo']['trades'] == []
+        assert grid.restore_plan(deleted['undo'])['id'] == plan['id']
 
 
 class TestSellValidationByAccount:

@@ -242,9 +242,9 @@ export const PlansView = {
         <div style="margin-top:16px;" v-if="detail.status==='broken'">
           <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:4px;">破网处置 · 三选一</div>
           <div class="brk-opts show" style="margin-top:6px;">
-            <div class="brk-opt" :class="{sel:brkAction==='hold'}" @click="selBrk('hold')"><div class="ot"><span class="rad"></span>装死持有</div><div class="cons">持仓不再买卖，等价格回到网内自动恢复网格。代价：<b>期间无网格收益</b>；好处：不确认亏损、不追加投入。</div></div>
+            <div class="brk-opt" :class="{sel:brkAction==='hold'}" @click="selBrk('hold')"><div class="ot"><span class="rad"></span>装死持有</div><div class="cons">持仓不再买卖，价格回网后由你确认恢复网格，不会自动改状态。代价：<b>期间无网格收益</b>；好处：不确认亏损、不追加投入。</div></div>
             <div class="brk-opt" :class="{sel:brkAction==='extend'}" @click="selBrk('extend')"><div class="ot"><span class="rad"></span>向下接网</div><div class="cons">以现价为新基准向下补挂新格。摊低成本、延续套利；代价：<b>追加资金</b>、单一品种敞口加大。</div></div>
-            <div class="brk-opt" :class="{sel:brkAction==='stop',dangersel:brkAction==='stop'}" @click="selBrk('stop')"><div class="ot"><span class="rad"></span>止损归档</div><div class="cons">按现价卖出全部网格持仓，<b>亏损落地</b>，计划转入已归档。好处：释放占用资金，结束纪律消耗。</div></div>
+            <div class="brk-opt" :class="{sel:brkAction==='stop',dangersel:brkAction==='stop'}" @click="selBrk('stop')"><div class="ot"><span class="rad"></span>止损归档</div><div class="cons">需先在券商卖出全部网格持仓并逐笔记成交，持仓清零后才能归档。<b>本操作不自动卖出，也不生成成交。</b></div></div>
           </div>
           <div class="btnrow"><button class="btn danger" @click="runBrkAction(detail)">确认处置</button></div>
         </div>
@@ -255,6 +255,7 @@ export const PlansView = {
           <button class="btn" @click="openTradeModal(detail)">记一笔成交</button>
           <button class="btn" v-if="detail.status==='active'" @click="setStatus(detail,'paused')">暂停</button>
           <button class="btn primary" v-if="detail.status==='paused'" @click="setStatus(detail,'active')">恢复</button>
+          <button class="btn primary" v-if="detail.status==='broken'" @click="setStatus(detail,'active')">回网后人工恢复</button>
           <button class="btn danger" v-if="detail.status==='active'||detail.status==='paused'" @click="closePlan(detail)">收网退出</button>
           <button class="btn" @click="closeDetail()">收起</button>
         </div>

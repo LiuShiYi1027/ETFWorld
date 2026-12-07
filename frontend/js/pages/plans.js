@@ -104,15 +104,9 @@ export const plansActions = {
       toast(`计划 <b>#${p.id} ${p.name}</b> 已删除${extra}`, '', {
         label: '撤销', fn: async () => {
           try {
-            const re = await API.post('/api/grid/plans', {
-              name: p.name, symbol: p.symbol, symbol_name: p.symbol_name,
-              base_price: p.base_price, grid_step: p.grid_step, grid_count: p.grid_count,
-              amount_per_grid: p.amount_per_grid, grid_mode: p.grid_mode,
-              shares_per_grid: p.shares_per_grid, step_increase: p.step_increase,
-              profit_retention: p.profit_retention, note: p.note,
-            });
-            await loadPlans();
-            toast(`已恢复为 <b>#${re.id}</b>`);
+            const re = await API.post('/api/grid/plans/restore', r.undo);
+            await loadPlans(); loadToday();
+            toast(`已恢复原计划 <b>#${re.id}</b>，成交与档位关联已还原`);
           } catch (e) { toast(e.message, 'warn'); }
         },
       });
@@ -130,15 +124,17 @@ export const plansActions = {
     if (!action) { toast('先选择一个处置方式'); return; }
     const h = (store.todayData && store.todayData.health.find(x => x.plan_id === p.id)) || {};
     const body = { action, new_base_price: action === 'extend' ? h.cur : undefined };
-    const r = await API.post(`/api/grid/plans/${p.id}/break-action`, body);
-    if (action === 'extend') {
-      toast(`已向下接网 · 新计划 <b>#${r.new_plan_id}</b>（基准 ${h.cur}），旧计划已标记破网`);
-    } else {
-      toast(action === 'hold' ? '已标记：装死持有（BROKEN），等价格回网' : '已止损归档（CLOSED）');
-    }
-    store.brkAction = null;
-    await loadPlans(); loadToday();
-    openPlan(p.id);
+    try {
+      const r = await API.post(`/api/grid/plans/${p.id}/break-action`, body);
+      if (action === 'extend') {
+        toast(`已向下接网 · 新计划 <b>#${r.new_plan_id}</b>（基准 ${h.cur}），旧计划已标记破网`);
+      } else {
+        toast(action === 'hold' ? '已保持 BROKEN，回网后可人工恢复' : '已归档（无剩余网格持仓）');
+      }
+      store.brkAction = null;
+      await loadPlans(); loadToday();
+      openPlan(p.id);
+    } catch (e) { toast(e.message, 'warn'); }
   },
 
   // ---- AI 计划体检 ----

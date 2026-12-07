@@ -10,6 +10,7 @@ E大网格策略：
 即严格"回升一格"，与上一格买入价重合。
 """
 import logging
+from datetime import datetime
 from typing import Dict, List, Optional
 
 from backend.models.database import GridPlanTable, TradeTable
@@ -275,9 +276,9 @@ class GridService:
                      new_base_price: float = None) -> Optional[Dict]:
         """
         破网处置三选一：
-        - hold   装死持有：标记 broken，不再挂新单，等价格回到网内
+        - hold   装死持有：标记 broken，不再挂新单；回网后由用户人工恢复
         - extend 向下接网：以 new_base_price（现价）为基准按原参数生成新计划，旧计划标记 broken
-        - stop   止损归档：标记 closed
+        - stop   止损归档：仅在网格持仓已清零后标记 closed；不自动生成卖出成交
         """
         if action not in ('hold', 'extend', 'stop'):
             raise ValueError("action 必须是 hold / extend / stop")
@@ -303,6 +304,18 @@ class GridService:
             elif action == 'hold':
                 plan.status = 'broken'
             else:
+                # 本应用只记录券商真实成交，不能因点击“止损”凭空生成卖出。
+                # 有剩余持仓时直接回滚，计划状态与成交账本都保持不变。
+                trades = session.query(TradeTable).filter_by(plan_id=plan_id).all()
+                held = sum(
+                    float(t.shares) if t.direction == 'buy' else -float(t.shares)
+                    for t in trades
+                )
+                if held > 1e-6:
+                    raise ValueError(
+                        f'仍有 {held:g} 份网格持仓，请先在券商卖出并逐笔记完成交，'
+                        '确认持仓清零后再归档；系统不会自动生成卖出成交'
+                    )
                 plan.status = 'closed'
         if action == 'extend':
             created = self.create_plan(params)
@@ -318,18 +331,103 @@ class GridService:
             return True
 
     def delete_plan(self, plan_id: int) -> Optional[Dict]:
-        """删除计划。关联成交不连带删除：解绑 plan_id/grid_level 后保留，
-        持仓自然落入组合层底仓账户（成交是真实账本，不能随计划蒸发）。"""
+        """删除计划但保留真实成交，并返回一次完整撤销所需的快照。"""
         with get_session() as session:
             plan = session.get(GridPlanTable, plan_id)
             if not plan:
                 return None
+            plan_snapshot = self._to_dict(plan)
+            plan_snapshot['updated_at'] = (
+                plan.updated_at.isoformat() if plan.updated_at else None
+            )
             trades = session.query(TradeTable).filter_by(plan_id=plan_id).all()
+            trade_refs = [
+                {'id': t.id, 'grid_level': t.grid_level}
+                for t in trades
+            ]
             for t in trades:
                 t.plan_id = None
                 t.grid_level = None
             session.delete(plan)
-            return {'ok': True, 'unlinked_trades': len(trades)}
+            return {
+                'ok': True,
+                'unlinked_trades': len(trades),
+                'undo': {'plan': plan_snapshot, 'trades': trade_refs},
+            }
+
+    def restore_plan(self, snapshot: Dict) -> Dict:
+        """按删除快照恢复原 ID、成交和档位；任何冲突都回滚整个撤销。"""
+        data = (snapshot or {}).get('plan') or {}
+        refs = (snapshot or {}).get('trades') or []
+        if not data.get('id') or not isinstance(refs, list):
+            raise ValueError('撤销快照不完整，无法恢复计划')
+        plan_id = int(data['id'])
+
+        with get_session() as session:
+            if session.get(GridPlanTable, plan_id) is not None:
+                raise ValueError(f'原计划 ID #{plan_id} 已被占用，无法撤销删除')
+
+            def parse_dt(key):
+                value = data.get(key)
+                return datetime.fromisoformat(value) if value else None
+
+            plan = GridPlanTable(
+                id=plan_id,
+                name=data['name'],
+                symbol=data['symbol'],
+                symbol_name=data.get('symbol_name'),
+                version=data.get('version') or '1.0',
+                grid_mode=data.get('grid_mode') or 'amount',
+                shares_per_grid=data.get('shares_per_grid'),
+                base_price=data['base_price'],
+                grid_step=data['grid_step'],
+                grid_count=data['grid_count'],
+                amount_per_grid=data['amount_per_grid'],
+                step_increase=data.get('step_increase') or 0,
+                profit_retention=data.get('profit_retention') or 0,
+                levels=data.get('levels') or [],
+                status=data.get('status') or 'active',
+                note=data.get('note'),
+                created_at=parse_dt('created_at') or datetime.now(),
+                updated_at=parse_dt('updated_at') or datetime.now(),
+            )
+            session.add(plan)
+            session.flush()
+
+            for ref in refs:
+                trade = session.get(TradeTable, ref.get('id'))
+                if trade is None:
+                    raise ValueError('原成交已被删除，无法完整撤销；计划仍保持删除状态')
+                if trade.plan_id is not None or trade.grid_level is not None:
+                    raise ValueError('原成交已关联其他计划或档位，无法完整撤销')
+                if trade.symbol != plan.symbol:
+                    raise ValueError('原成交标的已变化，无法完整撤销')
+                trade.plan_id = plan_id
+                trade.grid_level = ref.get('grid_level')
+            session.flush()
+
+            # 删除期间成交可能已作为底仓被使用；恢复前回放所有受影响账户，
+            # 防止撤销导致底仓或网格在历史时点出现负持仓。
+            from backend.services.trade_service import TradeService
+            TradeService._validate_position_timeline(
+                session, plan.symbol, plan_id=plan_id,
+                error_message='撤销会导致网格历史持仓为负，已取消恢复',
+            )
+            for level in {ref.get('grid_level') for ref in refs
+                          if ref.get('grid_level') is not None}:
+                TradeService._validate_position_timeline(
+                    session, plan.symbol, plan_id=plan_id, grid_level=level,
+                    error_message='撤销会导致网格档位历史持仓为负，已取消恢复',
+                )
+            TradeService._validate_position_timeline(
+                session, plan.symbol,
+                error_message='删除期间这些份额已作为底仓使用，撤销会导致底仓历史持仓为负',
+            )
+
+        restored = self.get_plan(plan_id)
+        if restored is None:  # 事务已提交却读不到，视为明确失败而非返回空成功
+            raise RuntimeError('计划恢复后读取失败')
+        return restored
 
     @staticmethod
     def _to_dict(p: GridPlanTable) -> Dict:

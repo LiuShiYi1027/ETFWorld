@@ -436,6 +436,15 @@ def grid_create(params: GridParams):
         raise HTTPException(400, str(e))
 
 
+@app.post('/api/grid/plans/restore')
+def grid_restore(snapshot: Dict):
+    """撤销最近一次删除：恢复原计划 ID 及全部成交、档位关联。"""
+    try:
+        return grid_service.restore_plan(snapshot)
+    except (KeyError, TypeError, ValueError) as e:
+        raise HTTPException(400, f'无法撤销删除：{e}')
+
+
 @app.get('/api/grid/plans')
 def grid_list():
     return grid_service.list_plans()
